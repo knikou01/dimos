@@ -65,14 +65,19 @@ class MovementManager(Module):
     # or an LLM-driven direct-move skill (both ARE meant to take over
     # indefinitely), but wrong for an automated in-process safety check
     # that wants to make a quick correction and then keep exploring
-    # autonomously. silent_stop claims the same teleop-priority window as
-    # tele_cmd_vel (so nav_cmd_vel is suppressed and the robot actually
-    # halts) WITHOUT calling _cancel_goal() -- no stop_movement broadcast,
-    # no NaN goal cancellation, so nothing downstream mistakes this for a
-    # human override. Optional (subscribed only if wired, same pattern as
+    # autonomously. silent_cmd_vel claims the same teleop-priority window
+    # as tele_cmd_vel (so nav_cmd_vel is suppressed) WITHOUT calling
+    # _cancel_goal() -- no stop_movement broadcast, no NaN goal
+    # cancellation, so nothing downstream mistakes this for a human
+    # override. Originally named silent_stop and only ever carried a
+    # Bool (always publishing zero velocity) -- generalized the same day
+    # to carry a real Twist instead, so a caller can command an actual
+    # reactive maneuver (e.g. backing away from a hazard) without
+    # aborting whatever autonomous session is running, not just halt in
+    # place. Optional (subscribed only if wired, same pattern as
     # goal_reached/explore_cmd elsewhere in this codebase) -- existing
     # blueprints that don't wire a publisher are unaffected.
-    silent_stop: In[Bool]
+    silent_cmd_vel: In[Twist]
 
     goal: Out[PointStamped]
     way_point: Out[PointStamped]
@@ -91,8 +96,10 @@ class MovementManager(Module):
         self.register_disposable(Disposable(self.clicked_point.subscribe(self._on_click)))
         self.register_disposable(Disposable(self.nav_cmd_vel.subscribe(self._on_nav)))
         self.register_disposable(Disposable(self.tele_cmd_vel.subscribe(self._on_teleop)))
-        if self.silent_stop.transport is not None:
-            self.register_disposable(Disposable(self.silent_stop.subscribe(self._on_silent_stop)))
+        if self.silent_cmd_vel.transport is not None:
+            self.register_disposable(
+                Disposable(self.silent_cmd_vel.subscribe(self._on_silent_cmd_vel))
+            )
 
     @rpc
     def stop(self) -> None:
@@ -138,16 +145,17 @@ class MovementManager(Module):
                 self._teleop_active = False
             self.cmd_vel.publish(msg)
 
-    def _on_silent_stop(self, msg: Bool) -> None:
-        """Like _on_teleop's priority claim (suppresses nav_cmd_vel and
-        halts the robot immediately) but deliberately WITHOUT
-        _cancel_goal() -- see silent_stop's declaration above for why."""
-        if not msg.data:
-            return
+    def _on_silent_cmd_vel(self, msg: Twist) -> None:
+        """Like _on_teleop's priority claim (suppresses nav_cmd_vel so this
+        command actually takes effect) but deliberately WITHOUT
+        _cancel_goal() -- see silent_cmd_vel's declaration above for why.
+        Publishes msg as-is (no tele_cmd_vel_scaling applied -- this isn't
+        a human/keyboard input, callers are expected to already send
+        exactly the velocity they want)."""
         with self._lock:
             self._teleop_active = True
             self._last_teleop_time = time.monotonic()
-        self.cmd_vel.publish(Twist(linear=Vector3(0.0, 0.0, 0.0), angular=Vector3(0.0, 0.0, 0.0)))
+        self.cmd_vel.publish(msg)
 
     def _on_teleop(self, msg: Twist) -> None:
         with self._lock:
