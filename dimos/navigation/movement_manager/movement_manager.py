@@ -56,6 +56,23 @@ class MovementManager(Module):
     clicked_point: In[PointStamped]
     nav_cmd_vel: In[Twist]
     tele_cmd_vel: In[Twist]
+    # Added 2026-07-15 for drone-room-mapper's AgenticFrontierSelector
+    # safety monitor. tele_cmd_vel (see _on_teleop) always calls
+    # _cancel_goal(), which broadcasts stop_movement=True -- consumers
+    # like WavefrontFrontierExplorer treat that as "a human took over,
+    # abort the whole autonomous session", not just "cancel the current
+    # goal". That's the right behavior for an actual human/teleop client
+    # or an LLM-driven direct-move skill (both ARE meant to take over
+    # indefinitely), but wrong for an automated in-process safety check
+    # that wants to make a quick correction and then keep exploring
+    # autonomously. silent_stop claims the same teleop-priority window as
+    # tele_cmd_vel (so nav_cmd_vel is suppressed and the robot actually
+    # halts) WITHOUT calling _cancel_goal() -- no stop_movement broadcast,
+    # no NaN goal cancellation, so nothing downstream mistakes this for a
+    # human override. Optional (subscribed only if wired, same pattern as
+    # goal_reached/explore_cmd elsewhere in this codebase) -- existing
+    # blueprints that don't wire a publisher are unaffected.
+    silent_stop: In[Bool]
 
     goal: Out[PointStamped]
     way_point: Out[PointStamped]
@@ -74,6 +91,8 @@ class MovementManager(Module):
         self.register_disposable(Disposable(self.clicked_point.subscribe(self._on_click)))
         self.register_disposable(Disposable(self.nav_cmd_vel.subscribe(self._on_nav)))
         self.register_disposable(Disposable(self.tele_cmd_vel.subscribe(self._on_teleop)))
+        if self.silent_stop.transport is not None:
+            self.register_disposable(Disposable(self.silent_stop.subscribe(self._on_silent_stop)))
 
     @rpc
     def stop(self) -> None:
@@ -118,6 +137,17 @@ class MovementManager(Module):
                     return
                 self._teleop_active = False
             self.cmd_vel.publish(msg)
+
+    def _on_silent_stop(self, msg: Bool) -> None:
+        """Like _on_teleop's priority claim (suppresses nav_cmd_vel and
+        halts the robot immediately) but deliberately WITHOUT
+        _cancel_goal() -- see silent_stop's declaration above for why."""
+        if not msg.data:
+            return
+        with self._lock:
+            self._teleop_active = True
+            self._last_teleop_time = time.monotonic()
+        self.cmd_vel.publish(Twist(linear=Vector3(0.0, 0.0, 0.0), angular=Vector3(0.0, 0.0, 0.0)))
 
     def _on_teleop(self, msg: Twist) -> None:
         with self._lock:
